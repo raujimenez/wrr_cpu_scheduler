@@ -1,1 +1,61 @@
-Place sched.c and sched_wrr.c in folder LINUX_SRC/kernel and sched.h in folder LINUX_SRC/include/linux
+# Weighted Round Robin (WRR) CPU scheduler for Linux 2.6.32
+
+A new scheduling class, `SCHED_WRR` (policy 6), added to the Linux 2.6.32
+kernel (x86 32-bit; the patch was generated against `linux-2.6.32`, 2009-12
+tarball). Each process has a weight; its time slice is `DEF_TIMESLICE * weight`
+(`DEF_TIMESLICE` is 100 ms worth of ticks). Processes are also grouped by
+user: each user group gets a fixed slice (`DEF_TIMESLICE * 8`) and is
+requeued round-robin, and within a group each task round-robins using its own
+weighted slice.
+
+This is kernel code. It needs a Linux build environment and a VM or spare
+machine to boot the result; it cannot be built or run on macOS.
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| `sched.c` | Replaces `kernel/sched.c`: adds the `wrr_rq` runqueue and includes `sched_wrr.c`. |
+| `sched_wrr.c` | The WRR scheduling class (enqueue/dequeue, tick handling, user groups). Goes in `kernel/`. |
+| `sched.h` | Replaces `include/linux/sched.h`: defines `SCHED_WRR`, `sched_wrr_entity`, and the per-task `wrr` fields. |
+| `get_wrr_weight.c` | Syscall `get_wrr_weight(pid)`: returns the task's WRR weight, or -1 if the pid does not exist. |
+| `set_wrr_scheduler.c` | Syscall `set_wrr_scheduler(pid, weight)`: sets the weight and switches the task to `SCHED_WRR`. |
+| `patch_file` | Unified diff (`diff -uNr`) against a pristine 2.6.32 tree: registers the two syscalls (numbers 337 and 338 in `unistd_32.h` and `syscall_table_32.S`) and includes the build-generated files from the author's configured tree (`.config`, `include/config/...`, `usr/include/...`). |
+| `cpu_test.c` | User-space test program (see below). |
+
+## Applying and building
+
+1. Unpack `linux-2.6.32` and `cd` into it.
+2. Copy `sched.c` and `sched_wrr.c` into `kernel/`, `sched.h` into
+   `include/linux/` (as `sched.h`), and the two syscall sources
+   (`get_wrr_weight.c`, `set_wrr_scheduler.c`) into `kernel/`, adding them to
+   `kernel/Makefile` (`obj-y += get_wrr_weight.o set_wrr_scheduler.o`).
+3. Apply the syscall registration from the root of the kernel tree:
+   `patch -p1 --dry-run < /path/to/patch_file` first. The diff paths use a
+   `../Downloads/linux-2.6.32/` prefix, so `-p1` strips it. Most of the patch
+   is generated configuration output; at minimum you need the hunks for
+   `arch/x86/include/asm/syscall.h`, `unistd_32.h` and `syscall_table_32.S`.
+4. Configure and build as usual (`make oldconfig && make && make modules_install install`), then
+   boot the new kernel.
+
+## Weights
+
+A weight is a positive integer; a task with weight 3 runs for three times the
+slice of a task with weight 1 each time it is scheduled. A new task's default
+weight comes from the priority passed in when the policy is set. Read it with
+`get_wrr_weight`.
+
+## Running the test
+
+`cpu_test.c` forks, gives the parent weight 1 and the child weight 3, calls
+the two syscalls, then busy-loops forever so you can compare CPU use with
+`top` (stop with Ctrl-C or `kill`). Build and run on the patched kernel:
+
+```sh
+gcc -o cpu_test cpu_test.c
+./cpu_test
+```
+
+Note: `cpu_test.c` calls `set_wrr_scheduler` with three arguments
+(`pid, SCHED_WRR, &weight`) while the syscall in `set_wrr_scheduler.c` takes
+`(pid, weight)`. Reconcile the two before relying on the result.
