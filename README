@@ -19,24 +19,48 @@ machine to boot the result; it cannot be built or run on macOS.
 | `sched_wrr.c` | The WRR scheduling class (enqueue/dequeue, tick handling, user groups). Goes in `kernel/`. |
 | `sched.h` | Replaces `include/linux/sched.h`: defines `SCHED_WRR`, `sched_wrr_entity`, and the per-task `wrr` fields. |
 | `get_wrr_weight.c` | Syscall `get_wrr_weight(pid)`: returns the task's WRR weight, or -1 if the pid does not exist. |
-| `set_wrr_scheduler.c` | Syscall `set_wrr_scheduler(pid, weight)`: sets the weight and switches the task to `SCHED_WRR`. |
-| `patch_file` | Unified diff (`diff -uNr`) against a pristine 2.6.32 tree: registers the two syscalls (numbers 337 and 338 in `unistd_32.h` and `syscall_table_32.S`) and includes the build-generated files from the author's configured tree (`.config`, `include/config/...`, `usr/include/...`). |
+| `set_wrr_scheduler.c` | Syscall `set_wrr_scheduler(pid, weight)`: sets `task->wrr.weight` and `task->policy` to `SCHED_WRR` (note: it only updates `->policy` and does not update `sched_class` or move the task between runqueues). |
+| `patch_file` | Complete unified diff (`diff -uNr`) against a pristine 2.6.32 tree: includes `kernel/sched.c`, `kernel/sched_wrr.c`, `include/linux/sched.h`, `my_source/{get_wrr_weight.c,set_wrr_scheduler.c,Makefile}`, top-level `Makefile` (adds `my_source/` to `core-y`), and the x86 syscall registration (`arch/x86/include/asm/syscall.h`, `arch/x86/include/asm/unistd_32.h`, `arch/x86/kernel/syscall_table_32.S` for syscalls 337 and 338), plus build-generated files from the author's configured tree (`.config`, `include/config/...`, `usr/include/...`, `scripts/...`, `Module.symvers`). |
 | `cpu_test.c` | User-space test program (see below). |
 
 ## Applying and building
 
-1. Unpack `linux-2.6.32` and `cd` into it.
+Choose **one** of the two approaches below — do not copy the standalone files
+and also apply the full `patch_file`, or you will get rejected hunks and
+duplicate syscall symbols (`my_source/` vs `kernel/`):
+
+### Option A: apply `patch_file` alone to a clean Linux 2.6.32 tree
+
+1. Unpack `linux-2.6.32` and `cd` into the kernel source root.
+2. Dry-run and then apply `patch_file`:
+   ```sh
+   patch -p1 --dry-run < /path/to/patch_file
+   patch -p1 < /path/to/patch_file
+   ```
+   Each diff header uses `--- ../Downloads/linux-2.6.32/...` and `+++ ./...`.
+   With `-p1`, stripping the first component of the `---` path only removes
+   `..` (leaving `Downloads/linux-2.6.32/...`), so `patch` falls back to the
+   `+++` target path (where `-p1` strips `./`, leaving `arch/...`, `kernel/...`,
+   `my_source/...`, etc.). Because `patch_file` also includes build-generated
+   artifacts (`.config`, `include/config/...`, `usr/include/...`, `scripts/...`),
+   run `make mrproper` (saving `.config` if desired) or strip those generated
+   hunks before building.
+3. Configure and build (`make oldconfig && make && make modules_install install`),
+   then boot the new kernel.
+
+### Option B: copy the standalone sources and apply only the syscall/Makefile hunks
+
+1. Unpack `linux-2.6.32` and `cd` into the kernel source root.
 2. Copy `sched.c` and `sched_wrr.c` into `kernel/`, `sched.h` into
-   `include/linux/` (as `sched.h`), and the two syscall sources
-   (`get_wrr_weight.c`, `set_wrr_scheduler.c`) into `kernel/`, adding them to
-   `kernel/Makefile` (`obj-y += get_wrr_weight.o set_wrr_scheduler.o`).
-3. Apply the syscall registration from the root of the kernel tree:
-   `patch -p1 --dry-run < /path/to/patch_file` first. The diff paths use a
-   `../Downloads/linux-2.6.32/` prefix, so `-p1` strips it. Most of the patch
-   is generated configuration output; at minimum you need the hunks for
-   `arch/x86/include/asm/syscall.h`, `unistd_32.h` and `syscall_table_32.S`.
-4. Configure and build as usual (`make oldconfig && make && make modules_install install`), then
-   boot the new kernel.
+   `include/linux/sched.h`, and `get_wrr_weight.c` and `set_wrr_scheduler.c`
+   into `my_source/` (or `kernel/`), wiring them into the build (`my_source/Makefile`
+   plus `core-y += ... my_source/` in the top-level `Makefile`, or adding
+   `obj-y += get_wrr_weight.o set_wrr_scheduler.o` to `kernel/Makefile`).
+3. Apply only the three x86 syscall registration hunks from `patch_file`
+   (`arch/x86/include/asm/syscall.h`, `arch/x86/include/asm/unistd_32.h`, and
+   `arch/x86/kernel/syscall_table_32.S`).
+4. Configure and build (`make oldconfig && make && make modules_install install`),
+   then boot the new kernel.
 
 ## Weights
 
@@ -58,4 +82,5 @@ gcc -o cpu_test cpu_test.c
 
 Note: `cpu_test.c` calls `set_wrr_scheduler` with three arguments
 (`pid, SCHED_WRR, &weight`) while the syscall in `set_wrr_scheduler.c` takes
-`(pid, weight)`. Reconcile the two before relying on the result.
+`(pid, weight)`, and `set_wrr_scheduler` only sets `task->policy` (not
+`task->sched_class`). Reconcile both before relying on the result.
